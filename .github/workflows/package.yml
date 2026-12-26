@@ -9,6 +9,11 @@ on:
         type: choice
         options: [both, boot, userdata]
         default: both
+      runner:
+        description: 自动分配时，boot 用 Apple Silicon，userdata 用 Intel
+        type: choice
+        options: [auto, macos-15, macos-15-intel]
+        default: auto
       root_partition:
         description: 启动镜像使用的独立 GPT 分区名，不会修改手机
         type: choice
@@ -33,7 +38,8 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    runs-on: macos-15
+    # 两个任务使用不同的托管池，降低单个 macOS 队列满载时的影响。
+    runs-on: ${{ (inputs.runner == 'macos-15-intel' || (inputs.runner == 'auto' && matrix.target == 'userdata')) && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
