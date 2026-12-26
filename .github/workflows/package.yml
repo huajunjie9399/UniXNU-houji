@@ -1,0 +1,184 @@
+name: Houji iOS 18.6.2
+run-name: "Houji 22G100 · ${{ inputs.target }} · ${{ inputs.root_partition }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 要构建的镜像
+        type: choice
+        options: [both, boot, userdata]
+        default: both
+      root_partition:
+        description: 启动镜像使用的独立 GPT 分区名，不会修改手机
+        type: choice
+        options: [ios18, unixnu]
+        default: ios18
+      recipient:
+        description: age 或 SSH Ed25519 公钥，留空仅验证构建。请勿填写私钥
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  UNIXNU_IPSW_JOBS: '8'
+  PROFILE: ios-18.6.2-22G100
+  OUT: UniXNU/out/houji/ios-18.6.2-22G100/houji_ios18
+  ROOT_PARTITION: ${{ inputs.root_partition }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: macos-15
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.target == 'both' && '["boot","userdata"]' || inputs.target == 'boot' && '["boot"]' || '["userdata"]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out houji
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out the matching UniXNU revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+
+      - name: Prepare macOS and check encryption recipient
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          df -h .
+          if [[ -n "$RECIPIENT" ]]; then
+            brew install age
+            age -r "$RECIPIENT" </dev/null >/dev/null
+          fi
+          brew install blacktop/tap/ipsw
+
+      # 根镜像只使用设备配置和 IPSW，无需内核、UEFI 或固件仓库。
+      - name: Build SHNGROOT from OS and SystemOS
+        if: matrix.target == 'userdata'
+        run: |
+          cp -R "device/profiles/os/$PROFILE" UniXNU/profiles/os/
+          python3 -u UniXNU/unixnu build userdata -D device --os "$PROFILE" |
+            sed '/flash it yourself with:/d'
+          df -h .
+
+      - name: Check out NativeMetal
+        if: matrix.target == 'boot'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 24d15979cf470f90b312c2c5db42f41a80638e0b
+          path: UniXNU/drivers/NativeMetal
+          persist-credentials: false
+
+      - name: Check out houji UEFI
+        if: matrix.target == 'boot'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Kizashi3/uefi-houji
+          ref: 2f660c540a3b6d584dd2351851c338706cab8c6a
+          path: uefi-houji
+          persist-credentials: false
+
+      - name: Prepare Xcode, Rust and board tools
+        if: matrix.target == 'boot'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install dtc unifdef cmake ninja bison glslang llvm lld mtools erofs-utils e2fsprogs
+          for dir in "$(brew --prefix erofs-utils)/sbin" "$(brew --prefix e2fsprogs)/sbin" "$(brew --prefix bison)/bin"; do
+            echo "$dir" >> "$GITHUB_PATH"
+          done
+          # 设备的 NativeMetal 构建脚本使用这个 Python 路径。
+          python3 -m venv "$HOME/houji-py312"
+          "$HOME/houji-py312/bin/python" -m pip install pyfatfs -r UniXNU/scripts/requirements-adreno-compiler.txt
+          echo "$HOME/houji-py312/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          echo 'UNIXNU_RUST_TOOLCHAIN=1.98.0' >> "$GITHUB_ENV"
+
+      - name: Apply houji patches and check configuration
+        if: matrix.target == 'boot'
+        working-directory: device
+        run: |
+          python3 -u scripts/prepare-unixnu-workspace.py --unixnu ../UniXNU
+          bash scripts/package.sh --no-deps --check
+
+      - name: Fetch and verify the stock firmware
+        if: matrix.target == 'boot'
+        working-directory: device
+        run: |
+          python3 -u scripts/download-houji-firmware.py --connections 8
+          python3 -u scripts/extract-houji-firmware.py --delete-archive
+          df -h .
+
+      - name: Build a first-install boot image
+        if: matrix.target == 'boot'
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # 每次独立的首次安装均生成新身份，不能用于覆盖已有 iOS 数据。
+          seed=$(python3 -c 'import secrets; print("%08x" % (1 + secrets.randbelow(0xffffffff)))')
+          echo "::add-mask::$seed"
+          umask 077
+          cat > ../UniXNU/unixnu.local.toml <<EOF
+          [build]
+          uefi = "../uefi-houji"
+          dtb = "../device/.cache/firmware/uefi/houji.dtb"
+          unique_chip_id = "$seed"
+          kernel_args = ["houji-root-partition=$ROOT_PARTITION"]
+          EOF
+          bash scripts/package.sh --no-deps --init-data
+
+      - name: Verify image, report SHA-256 and seal private files
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+          IMAGE_TARGET: ${{ matrix.target }}
+        run: |
+          python3 device/scripts/ci-verify-houji.py "$IMAGE_TARGET" "$OUT" "$ROOT_PARTITION"
+          if [[ -z "$RECIPIENT" ]]; then
+            echo 'Verification only. No files uploaded.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # 仅上传密文。大镜像直接流式压缩，避免再创建一份明文归档。
+          if [[ "$IMAGE_TARGET" == boot ]]; then
+            files=(boot/boot.img package.manifest.json runtime/data.dbr runtime/inputs.json unixnu.local.toml)
+            cp UniXNU/unixnu.local.toml "$OUT/"
+          else
+            files=(userdata/userdata-root.img userdata/userdata-root.json)
+          fi
+          tar -C "$OUT" -cf - "${files[@]}" | gzip -1 | age -r "$RECIPIENT" -o "$RUNNER_TEMP/$IMAGE_TARGET.tar.gz.age"
+
+      - name: Save only the encrypted archive
+        if: inputs.recipient != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: houji-22G100-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.target }}.tar.gz.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Report remaining space
+        if: always()
+        run: df -h .
