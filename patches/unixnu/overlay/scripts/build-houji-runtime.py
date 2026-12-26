@@ -198,6 +198,8 @@ def main() -> None:
             "xcrun", "--sdk", "iphoneos", "clang",
             "-target", "arm64e-apple-ios18.0", "-isysroot", ios_sdk,
             "-dynamiclib", "-O2", "-Wall",
+            # 定位适配库包含 __interpose，必须由 dyld 独立加载，不能进入共享缓存。
+            "-Wl,-not_for_dyld_shared_cache",
             "-install_name", "/System/Library/Extensions/HoujiLocationEureka.dylib",
             str(loc_src), f"-L{out_dir}", "-lMobileGestalt",
             "-o", str(loc_dylib),
