@@ -2,11 +2,15 @@
 """校验 houji 22G100 首次安装镜像，只把文件大小及校验和写入构建摘要。"""
 import hashlib
 import json
+import lzma
 import os
+import runpy
 import struct
 import subprocess
 import sys
 import tomllib
+import uuid
+import zlib
 from pathlib import Path
 
 
@@ -20,11 +24,49 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def verify_firmware(kernel):
+    """检查最终镜像内的驱动，防止两个同 GUID 的 DarwinBoot 被混用。"""
+    ffs = runpy.run_path(str(Path(__file__).with_name("import-houji-uefi.py")))
+    unzip = zlib.decompressobj(wbits=31)
+    raw = unzip.decompress(kernel, 4 * 1024 * 1024)
+    require(unzip.eof and unzip.unused_data.startswith(b"\xd0\x0d\xfe\xed")
+            and len(raw) == 352 + 0x300000, "Invalid houji BootShim, UEFI or DTB")
+    # 外层固件卷里只有一个 LZMA 压缩的子卷。只检查指定驱动自己的段。
+    volumes = [body for _, kind, body in ffs["files"](raw[352:]) if kind == 0x0b]
+    require(len(volumes) == 1, "Unexpected houji firmware volumes")
+    sections = ffs["sections"]
+    guided = dict(sections(volumes[0]))[0x02]
+    require(guided[:16] == uuid.UUID("ee4e5898-3914-4259-9d6e-dc7bd79403cf").bytes_le
+            and int.from_bytes(guided[16:18], "little") == 24, "Unexpected firmware compression")
+    packed = lzma.decompress(guided[20:], format=lzma.FORMAT_ALONE, memlimit=64 * 1024 * 1024)
+    volume = dict(sections(packed))[0x17]
+    drivers = {}
+    for guid, kind, body in ffs["files"](volume):
+        if kind != 0x07:
+            continue
+        fields = dict(sections(body))
+        name = fields.get(0x15, b"").decode("utf-16-le").rstrip("\0")
+        if name in ffs["REQUIRED_PROTOCOLS"] or name == "DarwinBoot":
+            require(name not in drivers, f"Duplicate UEFI driver {name} ({guid})")
+            drivers[name] = fields
+    require(drivers.keys() == set(ffs["REQUIRED_PROTOCOLS"]) | {"DarwinBoot"},
+            "Missing required houji UEFI driver")
+    darwin = drivers["DarwinBoot"][0x10]
+    require(all(key in darwin for key in (b"com.apple.kernel", b" mpss-page=", b"houji-wifi-pcie")),
+            "Wrong DarwinBoot in boot.img, expected houji arm64e fileset support")
+    # 固件包的 ULogDxe 曾在 DALSys 之前运行，导致 DALModEnv.c:115 断言。
+    for name, protocols in ffs["REQUIRED_PROTOCOLS"].items():
+        expected = ffs["protocol_depex"](protocols)
+        require(drivers[name].get(0x13) == expected, f"Incorrect {name} dependencies in boot.img")
+
+
 def verify_boot_menu(path, line):
     # 直接读最终 Android v0 镜像里的 FAT 卷，避免只验证中间目录而漏掉打包错误。
     with path.open("rb") as image:
         kernel, _, ramdisk, _, second, _, _, page, version = struct.unpack_from("<9I", image.read(44), 8)
-    require(version == 0 and page == 2048 and second == 0, "Unexpected houji boot header")
+        require(version == 0 and page == 2048 and second == 0, "Unexpected houji boot header")
+        image.seek(page)
+        verify_firmware(image.read(kernel))
     offset = page + (kernel + page - 1) // page * page
     require(offset + ramdisk == path.stat().st_size, "Invalid payload extent")
     raw = subprocess.check_output(
@@ -32,6 +74,8 @@ def verify_boot_menu(path, line):
         env={**os.environ, "MTOOLS_SKIP_CHECK": "1"},
     )
     menu = tomllib.loads(raw.decode("utf-8"))
+    require(menu.get("ui", {}).get("title") == "houji keys-observer v1"
+            and menu["boot"]["timeout"] > 0, "Missing houji key reader or boot timeout")
     entries = menu["entry"]
     ids = [e["id"] for e in entries]
     require(menu["boot"]["default"] == "xnu" and ids == ["xnu", "install", "reset", "shutdown"],

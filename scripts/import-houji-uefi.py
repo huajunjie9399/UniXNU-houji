@@ -13,6 +13,40 @@ INPUT = DEVICE / ".cache/firmware/houji/porting-inputs/uefi.img"
 # board.toml 固定的 OS3.0.307.0.WNCCNXM 包内 images/uefi.elf 的摘要。
 SHA256 = "a1458e59e6bcaddb8f2317d3cec08608cedf70983871690767cc1f6885d1330d"
 GZIP_GUID = uuid.UUID("1d301fe9-be79-4353-91c2-d23bc959ae0c")
+# 原厂用 APRIORI 强制排序，Mu 的 APRIORI 只包含核心驱动。厂商卷中
+# TRUE/END 表示可立即调度，在这里必须显式等待协议。按原厂协议表、
+# 板级 HoujiGpuPowerDxe/OemServices.inc 和 Houji-MuBasecore.patch 核对。
+DAL = uuid.UUID("ae37b942-457f-4c91-a196-d9669fd347a3")
+NPA = uuid.UUID("79d6c870-725e-489e-a0a1-27e7a5d0cb35")
+CLOCK = uuid.UUID("241afae6-885f-4f6c-a7ea-c28eab79c3e5")
+SHM_BRIDGE = uuid.UUID("9c1eb71f-dd6c-4ed5-9f6a-5cc0ca789f16")
+CHIP_INFO = uuid.UUID("b0760469-970c-487a-a4b5-28db7b45cef1")
+CMD_DB = uuid.UUID("1c34f691-d33d-4e14-b8f8-32c6c029e95b")
+PWR_UTILS = uuid.UUID("3c50e0f7-7d40-4a86-9067-11a2372bfc3d")
+RPMH = uuid.UUID("e1d0b573-f29f-495d-9352-ca0dd42a0a74")
+VCS = uuid.UUID("5b844124-1f5a-4e10-9992-daf11cbef386")
+SMEM = uuid.UUID("f4e5c7d0-d239-47cb-aacd-7f66ef763238")
+# 原厂 APRIORI 的索引 17 至 19 按 IPCC、Smp2p、SSR 调度。后两项的
+# TRUE/END 会使其在依赖 DAL 的 IPCCDxe 之前运行。此处使用协议 GUID。
+IPCC = uuid.UUID("52858ad7-8b16-4137-9c64-dfe04d942e80")
+SMP2P = uuid.UUID("fe8e7e5f-5bc9-45a2-8686-f22c12aff2a3")
+POWER_BASE = (DAL, CHIP_INFO, CMD_DB)
+# 电源和时钟驱动的原厂表达式只包含前三项，原厂 APRIORI 保证了其余顺序。
+POWER_EXTRA = {
+    "VcsDxe": (NPA, PWR_UTILS, RPMH),
+    "ClockDxe": (NPA, PWR_UTILS, RPMH, VCS),
+    "ICBDxe": (NPA, RPMH, CLOCK),
+}
+REQUIRED_PROTOCOLS = {
+    "ULogDxe": (DAL,),
+    "Smp2pDxe": (IPCC,),
+    "SSRDxe": (SMP2P, SMEM),
+    "NpaDxe": (DAL,),
+    **{name: POWER_BASE + extra for name, extra in POWER_EXTRA.items()},
+    "PILProxyDxe": (NPA,),
+    "DDRInfoDxe": (NPA, CLOCK),
+    "UFSDxe": (SHM_BRIDGE, NPA, CLOCK),
+}
 
 
 def require(ok, message):
@@ -62,9 +96,26 @@ def stock_files(image):
                 yield name, guid, fields
 
 
+def protocol_depex(protocols):
+    """生成 DXE 依赖的后缀表达式，逐个 PUSH、AND，最后 END。"""
+    return b"".join(b"\x02" + guid.bytes_le + (b"\x03" if i else b"")
+                    for i, guid in enumerate(protocols)) + b"\x08"
+
+
 def write_driver(folder, name, guid, fields):
-    # 保留原厂 GUID、PE32 和实际的依赖表达式，交由 Silicium 的 BINARY 规则打包。
+    # 保留原厂 GUID 和 PE32，交由 Silicium 的 BINARY 规则打包。
     require(fields[0x10].startswith(b"MZ"), f"Missing PE32 for {name}")
+    if name in REQUIRED_PROTOCOLS:
+        protocols = REQUIRED_PROTOCOLS[name]
+        if name in POWER_EXTRA:
+            # 原厂用三个 PUSH 后接两个 AND，与逐个 AND 的结果一致。
+            expected = b"".join(b"\x02" + p.bytes_le for p in POWER_BASE) + b"\x03\x03\x08"
+        else:
+            expected = b"\x06\x08"
+            require(all(p.bytes_le in fields[0x10] for p in protocols), f"Missing protocol in {name}")
+        require(fields.get(0x13) == expected,
+                f"Review {name} prerequisites before changing the firmware pin")
+        fields = {**fields, 0x13: protocol_depex(protocols)}
     folder.mkdir(parents=True, exist_ok=True)
     inf = [
         "[Defines]", "  INF_VERSION = 0x0001001B", f"  BASE_NAME = {name}",

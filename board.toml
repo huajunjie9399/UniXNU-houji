@@ -120,7 +120,9 @@ volume_crc32 = "0x0525501f"
 loader = "firmware"
 title = "Xiaomi 14 iOS 18.6.2 (22G100 arm64e)"
 dram_size = "0x200000000"
-timeout = 5
+# houji 的固件按菜单标题启用实体键读取，超时仍执行普通启动。
+houji_menu_keys = true
+timeout = 12
 panic_screen = false
 kernel_args = [
   "-v",

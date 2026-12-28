@@ -1,0 +1,12 @@
+--- a/scripts/unixnu/payload.py
++++ b/scripts/unixnu/payload.py
+@@ -313,6 +313,9 @@
+     if theme not in ('default', 'oc-like'):
+         raise Error(f'boot_menu_theme must be default or oc-like, got {theme!r}')
+     ui_block = f'[ui]\ntheme = "{theme}"\n' if theme != 'default' else ''
++    # houji 固件仅在明确选用此标题并检测到 TLMM 时才读取机身按键。
++    if spec.get('houji_menu_keys'):
++        ui_block = (ui_block or '[ui]\n') + 'title = "houji keys-observer v1"\n'
+     initrd = 'initrd = "Payloads/scratch-data.img"\n' if data else ''
+     loader = '' if spec.get('loader', 'firmware') == 'firmware' else '[[driver]]\npath = "Payloads/DarwinBoot.efi"\n'
+     config = (f'version = 1\n[boot]\ntimeout = {spec.get("timeout", 3)}\ndefault = "xnu"\n{ui_block}[kits]\nautoload = false\n{loader}'
