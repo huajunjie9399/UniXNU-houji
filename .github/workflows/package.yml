@@ -171,6 +171,7 @@ jobs:
         run: |
           # 在编译 XNU 前先验证原厂驱动、GPU 资源和完整的 UEFI，避免直到打包才发现缺件。
           python3 scripts/import-houji-uefi.py --uefi ../uefi-houji
+          python3 scripts/prepare-houji-clock.py --uefi ../uefi-houji
           python3 scripts/make-gpu-zap-assets.py --uefi ../uefi-houji
           python3 scripts/prepare-houji-loader.py --uefi ../uefi-houji --unixnu ../UniXNU
           python3 -u ../UniXNU/unixnu build firmware -D "$PWD" --os "$PROFILE" --uefi "$PWD/../uefi-houji"

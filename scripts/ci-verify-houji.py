@@ -32,7 +32,18 @@ def verify_firmware(kernel):
     require(unzip.eof and unzip.unused_data.startswith(b"\xd0\x0d\xfe\xed")
             and len(raw) == 352 + 0x300000, "Invalid houji BootShim, UEFI or DTB")
     # 外层固件卷里只有一个 LZMA 压缩的子卷。只检查指定驱动自己的段。
-    volumes = [body for _, kind, body in ffs["files"](raw[352:]) if kind == 0x0b]
+    outer = list(ffs["files"](raw[352:]))
+    # 早期页表由 SEC 的 MemoryMapLib 创建。只在厂商驱动中找到名称不能证明已映射。
+    sec = [body for _, kind, body in outer if kind == 0x03]
+    require(len(sec) == 1, "Missing or duplicate houji SEC")
+    for name, base, size in (
+        ("CLK_CTL", 0x00100000, 0x200000), ("GFX", 0x03D00000, 0x100000),
+        ("IRIS", 0x0AA00000, 0x200000), ("TITAN_SS", 0x0AC00000, 0x200000),
+        ("PCIE_RSCC", 0x01D00000, 0x15000), ("UFS_MEM_UFS_2LANE_G5_REGS", 0x01D80000, 0x40000),
+    ):
+        record = struct.pack("<32sQQ", name.encode("ascii"), base, size)
+        require(record in sec[0], f"Missing SEC mapping for {name}")
+    volumes = [body for _, kind, body in outer if kind == 0x0b]
     require(len(volumes) == 1, "Unexpected houji firmware volumes")
     sections = ffs["sections"]
     guided = dict(sections(volumes[0]))[0x02]
@@ -41,7 +52,10 @@ def verify_firmware(kernel):
     packed = lzma.decompress(guided[20:], format=lzma.FORMAT_ALONE, memlimit=64 * 1024 * 1024)
     volume = dict(sections(packed))[0x17]
     drivers = {}
+    cores = []
     for guid, kind, body in ffs["files"](volume):
+        if kind == 0x05:
+            cores.append(dict(sections(body))[0x10])
         if kind != 0x07:
             continue
         fields = dict(sections(body))
@@ -49,6 +63,10 @@ def verify_firmware(kernel):
         if name in ffs["REQUIRED_PROTOCOLS"] or name == "DarwinBoot":
             require(name not in drivers, f"Duplicate UEFI driver {name} ({guid})")
             drivers[name] = fields
+    require(len(cores) == 1, "Missing or duplicate DXE core")
+    if b"DEBUG_CLANGPDB" in cores[0]:
+        require(b"[HOUJI CLOCK] ready" in cores[0] and b"[HOUJI CLOCK] return" in cores[0],
+                "Missing houji clock profile in debug firmware")
     require(drivers.keys() == set(ffs["REQUIRED_PROTOCOLS"]) | {"DarwinBoot"},
             "Missing required houji UEFI driver")
     darwin = drivers["DarwinBoot"][0x10]
