@@ -53,8 +53,8 @@ REQUIRED_PROTOCOLS = {
     **AFTER_SHM,
     "PILProxyDxe": (NPA, CHIP_INFO),
     "DDRInfoDxe": (NPA, CLOCK),
-    "UFSDxe": (SHM_BRIDGE, SCM, NPA, CLOCK),
 }
+UFS_FILE_GUID = uuid.UUID("0d35cd8e-97ea-4f9a-96af-0f0d89f76567")
 
 
 def require(ok, message):
@@ -144,12 +144,22 @@ def main():
     parser.add_argument("--image", type=Path, default=INPUT)
     args = parser.parse_args()
     pkg = args.uefi / "Platforms/Xiaomi/houjiPkg"
-    dxe = (pkg / "Include/DXE.inc").read_text(encoding="utf-8")
+    dxe_path = pkg / "Include/DXE.inc"
+    dxe = dxe_path.read_text(encoding="utf-8")
     raw = (pkg / "Include/RAW.inc").read_text(encoding="utf-8")
+    # RAM 启动从 HoujiInitrdDxe 的只读 FAT 加载全部文件。原厂 UFSDxe
+    # 在休眠状态 02/04/02 下会直接断言。由内核 NativeUfs 接手并唤醒设备。
+    entry = "  INF Binaries/houji/QcomPkg/Drivers/UFSDxe/UFSDxe.inf"
+    comment = "  # RAM boot: NativeUfs owns the UFS controller after handoff."
+    require(dxe.splitlines().count(entry) + dxe.splitlines().count(comment) == 1
+            and "INF houjiPkg/Drivers/HoujiInitrdDxe/HoujiInitrdDxe.inf" in dxe,
+            "Unexpected houji storage configuration")
+    selected = dxe.replace(entry, comment)
     # 锁定版本中自定义显示驱动已关闭。忽略注释中的 INF 和显示面板 XML。
-    drivers = set(re.findall(r"(?m)^\s*INF\s+Binaries/houji/QcomPkg/Drivers/(\w+)/\1\.inf\b", dxe))
+    drivers = set(re.findall(r"(?m)^\s*INF\s+Binaries/houji/QcomPkg/Drivers/(\w+)/\1\.inf\b", selected))
     configs = set(re.findall(r"(?m)^\s*SECTION RAW\s*=\s*Binaries/houji/RawFiles/(\w+\.cfg)\b", raw))
-    require(len(drivers) == 29 and len(configs) == 3, "Unexpected houji DXE/RAW selection")
+    require(len(drivers) == 28 and "UFSDxe" not in drivers and len(configs) == 3,
+            "Unexpected houji DXE/RAW selection")
     wanted = drivers | configs
     sources = {}
     for name, guid, fields in stock_files(args.image.read_bytes()):
@@ -168,6 +178,8 @@ def main():
         guid, fields = sources[name]
         require(str(guid).upper() in raw and fields[0x19], f"Incorrect stock config: {name}")
         (root / "RawFiles" / name).write_bytes(fields[0x19])
+    if selected != dxe:
+        dxe_path.write_text(selected, encoding="utf-8", newline="\n")
     print(f"[OK] Stock UEFI SHA-256 verified, {len(drivers)} DXE drivers, {len(configs)} configuration files")
 
 

@@ -54,20 +54,21 @@ def verify_firmware(kernel):
     drivers = {}
     cores = []
     for guid, kind, body in ffs["files"](volume):
+        require(guid != ffs["UFS_FILE_GUID"], "Unexpected stock UFSDxe in RAM boot image")
         if kind == 0x05:
             cores.append(dict(sections(body))[0x10])
         if kind != 0x07:
             continue
         fields = dict(sections(body))
         name = fields.get(0x15, b"").decode("utf-16-le").rstrip("\0")
-        if name in ffs["REQUIRED_PROTOCOLS"] or name == "DarwinBoot":
+        if name in ffs["REQUIRED_PROTOCOLS"] or name in ("DarwinBoot", "HoujiInitrdDxe"):
             require(name not in drivers, f"Duplicate UEFI driver {name} ({guid})")
             drivers[name] = fields
     require(len(cores) == 1, "Missing or duplicate DXE core")
     if b"DEBUG_CLANGPDB" in cores[0]:
         require(b"[HOUJI CLOCK] ready" in cores[0] and b"[HOUJI CLOCK] return" in cores[0],
                 "Missing houji clock profile in debug firmware")
-    require(drivers.keys() == set(ffs["REQUIRED_PROTOCOLS"]) | {"DarwinBoot"},
+    require(drivers.keys() == set(ffs["REQUIRED_PROTOCOLS"]) | {"DarwinBoot", "HoujiInitrdDxe"},
             "Missing required houji UEFI driver")
     darwin = drivers["DarwinBoot"][0x10]
     require(all(key in darwin for key in (b"com.apple.kernel", b" mpss-page=", b"houji-wifi-pcie")),
@@ -79,6 +80,8 @@ def verify_firmware(kernel):
 
 
 def verify_boot_menu(path, line):
+    require([arg for arg in line.split() if arg.startswith("native-ufs-root=")] == ["native-ufs-root=1"],
+            "RAM boot requires XNU NativeUfs for the root partition")
     # 直接读最终 Android v0 镜像里的 FAT 卷，避免只验证中间目录而漏掉打包错误。
     with path.open("rb") as image:
         kernel, _, ramdisk, _, second, _, _, page, version = struct.unpack_from("<9I", image.read(44), 8)
