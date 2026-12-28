@@ -182,6 +182,13 @@ kernel_args = [
   "houji-audio=1",
 ]
 
+# 仅在安装菜单确认后初始化 iOS Data。普通启动和超时启动必须保留已有数据。
+[payload.install]
+title = "Install (wipe iOS Data)"
+confirm = "Erase iOS Data and install?"
+confirm_titles = ["Erase iOS Data and boot"]
+confirm_args = ["data-reset=1"]
+
 [payload.adt]
 unique_chip_id = "required"
 packed_data_ramdisk = true

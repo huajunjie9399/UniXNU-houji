@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import struct
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -16,6 +18,37 @@ def sha256(path):
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def verify_boot_menu(path, line):
+    # 直接读最终 Android v0 镜像里的 FAT 卷，避免只验证中间目录而漏掉打包错误。
+    with path.open("rb") as image:
+        kernel, _, ramdisk, _, second, _, _, page, version = struct.unpack_from("<9I", image.read(44), 8)
+    require(version == 0 and page == 2048 and second == 0, "Unexpected houji boot header")
+    offset = page + (kernel + page - 1) // page * page
+    require(offset + ramdisk == path.stat().st_size, "Invalid payload extent")
+    raw = subprocess.check_output(
+        ["mcopy", "-i", f"{path}@@{offset}", "::/EFI/UniXNU/unixnu.toml", "-"],
+        env={**os.environ, "MTOOLS_SKIP_CHECK": "1"},
+    )
+    menu = tomllib.loads(raw.decode("utf-8"))
+    entries = menu["entry"]
+    ids = [e["id"] for e in entries]
+    require(menu["boot"]["default"] == "xnu" and ids == ["xnu", "install", "reset", "shutdown"],
+            "Wrong default or missing install menu")
+    normal, install = entries[:2]
+    for entry in (normal, install):
+        require(entry["type"] == "xnu" and entry["path"] == "Payloads/kernel.macho"
+                and entry["initrd"] == "Payloads/scratch-data.img" and entry["args"] == line,
+                "Boot menu and manifest disagree")
+    # 日常启动不得重置 Data。安装项只允许在二次确认后追加一次重置参数。
+    require("data-reset" not in line and "sheng-data-persist=2" in line.split()
+            and not any(k.startswith("confirm") for k in normal), "Unsafe normal boot")
+    choices = install.get("confirm_titles")
+    require(install.get("confirm", "").strip()
+            and isinstance(choices, list) and len(choices) == 1 and choices[0].strip()
+            and install.get("confirm_args") == ["data-reset=1"]
+            and len((line + " data-reset=1").encode("ascii")) <= 1000, "Unsafe install menu")
 
 
 def verify(target, out, partition):
@@ -52,6 +85,8 @@ def verify(target, out, partition):
     with path.open("rb") as image:
         require(image.read(8) == magic, f"Invalid {path.name} header")
     require(path.stat().st_size == size and sha256(path) == digest, f"Invalid {path.name} size or digest")
+    if target == "boot":
+        verify_boot_menu(path, data["kernel_command_line"])
     return f"Verified `{path.name}` · {size:,} bytes · SHA-256 `{digest}`"
 
 
