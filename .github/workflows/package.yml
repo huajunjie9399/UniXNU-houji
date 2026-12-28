@@ -135,9 +135,9 @@ jobs:
             cmake --version
             ninja --version
           else
-            brew install cmake ninja llvm lld
+            brew install cmake ninja llvm lld glslang
           fi
-          brew install dtc unifdef bison glslang mtools erofs-utils e2fsprogs
+          brew install dtc unifdef bison mtools erofs-utils e2fsprogs
           for dir in "$(brew --prefix erofs-utils)/sbin" "$(brew --prefix e2fsprogs)/sbin" "$(brew --prefix bison)/bin"; do
             echo "$dir" >> "$GITHUB_PATH"
           done
@@ -162,6 +162,17 @@ jobs:
           python3 -u scripts/download-houji-firmware.py --connections 8
           python3 -u scripts/extract-houji-firmware.py --delete-archive
           df -h .
+
+      - name: Import stock DXE drivers and verify the UEFI build
+        if: matrix.target == 'boot'
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # 在编译 XNU 前先验证原厂驱动、GPU 资源和完整的 UEFI，避免直到打包才发现缺件。
+          python3 scripts/import-houji-uefi.py --uefi ../uefi-houji
+          python3 scripts/make-gpu-zap-assets.py --uefi ../uefi-houji
+          python3 -u ../UniXNU/unixnu build firmware -D "$PWD" --os "$PROFILE" --uefi "$PWD/../uefi-houji"
 
       - name: Build a first-install boot image
         if: matrix.target == 'boot'

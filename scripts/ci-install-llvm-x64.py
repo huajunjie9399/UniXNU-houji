@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Fetch & relocate prebuilt LLVM 23.1.0 + z3 + zstd sonoma x86_64 bottles from GHCR."""
+"""为 Intel CI 安装并验证固定版本的 Homebrew LLVM 和 glslang 工具。"""
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 BOTTLES = [
@@ -31,6 +33,17 @@ BOTTLES = [
         "https://ghcr.io/v2/homebrew/core/zstd/blobs/sha256:8b8656acd6f30bcbbb9a033ae840afea299c9f0852f71b7540492b0fe7a36742",
         ["zstd/*/lib/libzstd*.dylib"],
     ),
+    # Homebrew/homebrew-core@3fc5d68e 的 Sonoma 发行包，避免连带从源码升级 CMake。
+    (
+        "spirv-tools",
+        "https://ghcr.io/v2/homebrew/core/spirv-tools/blobs/sha256:6aaa2f3af843c0cc540ec797ea023da04105278f680bbec07ed0597b980a54e8",
+        ["spirv-tools/*/lib/libSPIRV-Tools*.dylib"],
+    ),
+    (
+        "glslang",
+        "https://ghcr.io/v2/homebrew/core/glslang/blobs/sha256:42735380880b59539e319bb51d6c3444520adf310c933f5624cc61a73e36400e",
+        ["glslang/*/bin/glslang*", "glslang/*/lib/*.dylib"],
+    ),
 ]
 
 
@@ -39,7 +52,8 @@ def main() -> int:
     bin_dir = root / "bin"
     lib_dir = root / "lib"
     objcopy = bin_dir / "llvm-objcopy"
-    if not (objcopy.is_file() and os.access(objcopy, os.X_OK)):
+    validator = bin_dir / "glslangValidator"
+    if not all(os.access(p, os.X_OK) for p in (objcopy, validator)):
         bin_dir.mkdir(parents=True, exist_ok=True)
         lib_dir.mkdir(parents=True, exist_ok=True)
         for name, url, patterns in BOTTLES:
@@ -48,14 +62,13 @@ def main() -> int:
             tar_cmd = ["tar", "-xzf", "-", "--strip-components=2", "-C", str(root)]
             for pat in patterns:
                 tar_cmd.extend(["--include", pat])
-            p1 = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE)
-            p2 = subprocess.Popen(tar_cmd, stdin=p1.stdout)
-            assert p1.stdout is not None
-            p1.stdout.close()
-            rc2 = p2.wait()
-            rc1 = p1.wait()
-            if rc1 != 0 or rc2 != 0:
-                print(f"[ci-llvm] WARN {name} curl={rc1} tar={rc2}", flush=True)
+            with tempfile.TemporaryFile() as archive:
+                subprocess.run(curl_cmd, stdout=archive, check=True)
+                archive.seek(0)
+                if hashlib.file_digest(archive, "sha256").hexdigest() != url.rsplit(":", 1)[1]:
+                    raise SystemExit(f"{name}: bottle SHA-256 mismatch")
+                archive.seek(0)
+                subprocess.run(tar_cmd, stdin=archive, check=True)
         cxx_dir = lib_dir / "c++"
         if cxx_dir.is_dir():
             for p in cxx_dir.glob("*.dylib"):
@@ -82,6 +95,7 @@ def main() -> int:
             if not is_bin:
                 subprocess.run(["install_name_tool", "-id", "@loader_path/" + t.name, str(t)], check=True)
 
+    subprocess.run([str(validator), "--version"], check=True)
     # Smoke-test Mach-O --remove-section + --globalize-symbol immediately!
     subprocess.run([str(objcopy), "--version"], check=True)
     test_c = Path("/tmp/oc_test.c")
