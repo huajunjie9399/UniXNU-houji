@@ -20,6 +20,7 @@ DAL = uuid.UUID("ae37b942-457f-4c91-a196-d9669fd347a3")
 NPA = uuid.UUID("79d6c870-725e-489e-a0a1-27e7a5d0cb35")
 CLOCK = uuid.UUID("241afae6-885f-4f6c-a7ea-c28eab79c3e5")
 SHM_BRIDGE = uuid.UUID("9c1eb71f-dd6c-4ed5-9f6a-5cc0ca789f16")
+SCM = uuid.UUID("77ed108d-8524-4b8b-9d2e-34987aecb9c1")
 CHIP_INFO = uuid.UUID("b0760469-970c-487a-a4b5-28db7b45cef1")
 CMD_DB = uuid.UUID("1c34f691-d33d-4e14-b8f8-32c6c029e95b")
 PWR_UTILS = uuid.UUID("3c50e0f7-7d40-4a86-9067-11a2372bfc3d")
@@ -37,15 +38,22 @@ POWER_EXTRA = {
     "ClockDxe": (NPA, PWR_UTILS, RPMH, VCS),
     "ICBDxe": (NPA, RPMH, CLOCK),
 }
+# 这两个模块原来没有 DEPEX 段。两者均等待 ShmBridgeDxeLA，后者
+# 仍按 EDK II 的默认规则等到架构协议全部就绪后才会发布 SHM_BRIDGE。
+AFTER_SHM = {
+    "ScmDxeCompat": (CHIP_INFO, SHM_BRIDGE),
+    "TzDxeLA": (SHM_BRIDGE, SCM),
+}
 REQUIRED_PROTOCOLS = {
     "ULogDxe": (DAL,),
     "Smp2pDxe": (IPCC,),
     "SSRDxe": (SMP2P, SMEM),
     "NpaDxe": (DAL,),
     **{name: POWER_BASE + extra for name, extra in POWER_EXTRA.items()},
-    "PILProxyDxe": (NPA,),
+    **AFTER_SHM,
+    "PILProxyDxe": (NPA, CHIP_INFO),
     "DDRInfoDxe": (NPA, CLOCK),
-    "UFSDxe": (SHM_BRIDGE, NPA, CLOCK),
+    "UFSDxe": (SHM_BRIDGE, SCM, NPA, CLOCK),
 }
 
 
@@ -111,7 +119,7 @@ def write_driver(folder, name, guid, fields):
             # 原厂用三个 PUSH 后接两个 AND，与逐个 AND 的结果一致。
             expected = b"".join(b"\x02" + p.bytes_le for p in POWER_BASE) + b"\x03\x03\x08"
         else:
-            expected = b"\x06\x08"
+            expected = None if name in AFTER_SHM else b"\x06\x08"
             require(all(p.bytes_le in fields[0x10] for p in protocols), f"Missing protocol in {name}")
         require(fields.get(0x13) == expected,
                 f"Review {name} prerequisites before changing the firmware pin")
@@ -149,6 +157,9 @@ def main():
             require(name not in sources, f"Duplicate stock file: {name}")
             sources[name] = guid, fields
     require(wanted == sources.keys(), f"Missing stock files: {sorted(wanted - sources.keys())}")
+    bridge = sources["ShmBridgeDxeLA"][1]
+    require(0x13 not in bridge and SHM_BRIDGE.bytes_le in bridge[0x10],
+            "Review the architectural prerequisites of ShmBridgeDxeLA")
     root = args.uefi / "Binaries/houji"
     for name in sorted(drivers):
         write_driver(root / "QcomPkg/Drivers" / name, name, *sources[name])
